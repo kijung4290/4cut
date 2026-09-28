@@ -2,9 +2,10 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   Camera, Check, ChevronLeft, ChevronRight, Download, ImagePlus,
-  Mail, MessageCircle, Move, RefreshCw, Sparkles, Upload, X, Save, Home
+  Mail, MessageCircle, Move, RefreshCw, Sparkles, Upload, X, Save, Home, QrCode, Video
 } from 'lucide-react';
 import { decode, decodeFrames, encode } from 'modern-gif';
+import QRCode from 'qrcode';
 import gifWorkerUrl from 'modern-gif/worker?url';
 import './styles.css';
 
@@ -21,6 +22,9 @@ const GUIDE_PLACEMENT = { x: 0.64, y: 0.08, width: 0.34, height: 0.84 };
 const MAX_GIF_UPLOAD_BYTES = 40 * 1024 * 1024;
 const TARGET_GIF_BYTES = 900 * 1024;
 const MAX_DECODED_GIF_BYTES = 220 * 1024 * 1024;
+// 서버 함수 요청 크기 제한(4.5MB)보다 작게 영상을 나눠 올린다.
+const VIDEO_PART_BYTES = 3 * 1000 * 1000;
+const VIDEO_MIME_TYPES = ['video/mp4;codecs=avc1.42E01E', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
 const DEFAULT_SETTINGS = {
   templateId: 'blue',
   bg: '#2155e8',
@@ -328,6 +332,9 @@ function App() {
   const [finalUrl, setFinalUrl] = useState('');
   const [phone, setPhone] = useState('');
   const [sending, setSending] = useState(false);
+  const [video, setVideo] = useState(null);
+  const [share, setShare] = useState(null);
+  const [sharing, setSharing] = useState('');
 
   useEffect(() => {
     if (step === 0) startCamera();
@@ -349,6 +356,11 @@ function App() {
   }, [step, selected, settings]);
 
   useEffect(() => () => finalUrl && URL.revokeObjectURL(finalUrl), [finalUrl]);
+
+  useEffect(() => () => video && URL.revokeObjectURL(video.url), [video]);
+
+  // 사진 구성이 바뀌면 이전에 만든 QR은 더 이상 현재 네컷과 맞지 않는다.
+  useEffect(() => { setShare(null); }, [step, selected, video]);
 
   useEffect(() => () => { captureRunRef.current += 1; }, []);
 
@@ -377,14 +389,12 @@ function App() {
     streamRef.current = null;
   }
 
-  function captureFrame() {
+  function drawCameraFrame(ctx, width, height) {
     const v = videoRef.current;
-    const c = document.createElement('canvas');
-    c.width = 900; c.height = 675;
-    const ctx = c.getContext('2d');
+    if (!v?.videoWidth) return;
     ctx.save();
-    ctx.translate(c.width, 0); ctx.scale(-1, 1);
-    drawCover(ctx, v, 0, 0, c.width, c.height);
+    ctx.translate(width, 0); ctx.scale(-1, 1);
+    drawCover(ctx, v, 0, 0, width, height);
     ctx.restore();
     const guide = guideGifRef.current;
     if (settings.guideGif && guide?.complete && guide.naturalWidth) {
@@ -392,13 +402,57 @@ function App() {
       drawContain(
         ctx,
         guide,
-        c.width * placement.x,
-        c.height * placement.y,
-        c.width * placement.width,
-        c.height * placement.height
+        width * placement.x,
+        height * placement.y,
+        width * placement.width,
+        height * placement.height
       );
     }
+  }
+
+  function captureFrame() {
+    const c = document.createElement('canvas');
+    c.width = 900; c.height = 675;
+    drawCameraFrame(c.getContext('2d'), c.width, c.height);
     return createShot(c.toDataURL('image/jpeg', .92));
+  }
+
+  // 사진과 똑같이 좌우 반전·GIF 합성된 화면을 녹화한다.
+  function startRecording() {
+    if (typeof MediaRecorder === 'undefined' || !HTMLCanvasElement.prototype.captureStream) return null;
+    const mimeType = VIDEO_MIME_TYPES.find(type => MediaRecorder.isTypeSupported?.(type));
+    const canvas = document.createElement('canvas');
+    canvas.width = 960; canvas.height = 720;
+    const ctx = canvas.getContext('2d');
+    let frameId = 0;
+    const draw = () => { drawCameraFrame(ctx, canvas.width, canvas.height); frameId = requestAnimationFrame(draw); };
+    draw();
+    const stream = canvas.captureStream(30);
+    let recorder;
+    try {
+      recorder = new MediaRecorder(stream, { ...(mimeType ? { mimeType } : {}), videoBitsPerSecond: 1_500_000 });
+    } catch {
+      cancelAnimationFrame(frameId);
+      stream.getTracks().forEach(track => track.stop());
+      return null;
+    }
+    const chunks = [];
+    recorder.ondataavailable = event => { if (event.data?.size) chunks.push(event.data); };
+    const finished = new Promise(resolve => {
+      recorder.onstop = () => {
+        cancelAnimationFrame(frameId);
+        stream.getTracks().forEach(track => track.stop());
+        const type = (recorder.mimeType || mimeType || 'video/webm').split(';')[0];
+        resolve(chunks.length ? new Blob(chunks, { type }) : null);
+      };
+    });
+    recorder.start(1000);
+    return {
+      stop() {
+        if (recorder.state !== 'inactive') recorder.stop();
+        return finished;
+      }
+    };
   }
 
   async function snap() {
@@ -409,6 +463,10 @@ function App() {
     setIsCapturing(true);
     setShots([]);
     setSelected([]);
+    setVideo(null);
+    let recording = null;
+    try { recording = startRecording(); }
+    catch { recording = null; }
 
     try {
       for (let second = 5; second >= 1; second -= 1) {
@@ -434,11 +492,16 @@ function App() {
       }
 
       setCountdown('촬영 완료!');
-      await delay(700);
-      if (captureRunRef.current === runId) setStep(1);
+      const [videoBlob] = await Promise.all([recording?.stop(), delay(700)]);
+      recording = null;
+      if (captureRunRef.current !== runId) return;
+      if (videoBlob) setVideo({ blob: videoBlob, url: URL.createObjectURL(videoBlob) });
+      setStep(1);
     } catch {
       flashToast('촬영 이미지를 만들지 못했습니다. 다시 시도해 주세요.');
     } finally {
+      // 촬영이 중간에 취소되면 녹화도 버린다.
+      recording?.stop();
       if (captureRunRef.current === runId) {
         setCountdown(null);
         setIsCapturing(false);
@@ -593,6 +656,50 @@ function App() {
     flashToast('JPG 파일을 저장했습니다.');
   }
 
+  function downloadVideo() {
+    if (!video) return;
+    const a = document.createElement('a');
+    a.href = video.url; a.download = `우리의네컷_영상_${Date.now()}.${videoExtension(video.blob.type)}`; a.click();
+    flashToast('촬영 영상을 저장했습니다.');
+  }
+
+  async function createShare() {
+    if (sharing || !finalUrl) return;
+    const id = crypto.randomUUID();
+    const uploads = [
+      { name: 'strip.jpg', load: getFile },
+      ...selected.map((photo, index) => ({ name: `photo-${index + 1}.jpg`, load: () => toJpegBlob(photo.src, 1600, .9) }))
+    ];
+    if (video) {
+      const extension = videoExtension(video.blob.type);
+      const partCount = Math.ceil(video.blob.size / VIDEO_PART_BYTES);
+      for (let index = 0; index < partCount; index += 1) {
+        const part = video.blob.slice(index * VIDEO_PART_BYTES, (index + 1) * VIDEO_PART_BYTES);
+        uploads.push({ name: `video-${String(index).padStart(3, '0')}.${extension}`, load: () => part });
+      }
+    }
+    try {
+      for (let index = 0; index < uploads.length; index += 1) {
+        setSharing(`QR 준비 중… ${Math.round(index / uploads.length * 100)}%`);
+        const body = await uploads[index].load();
+        const response = await fetch(`/api/share?id=${id}&name=${uploads[index].name}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body
+        });
+        const result = await readApiResponse(response);
+        if (!response.ok) throw new Error(result.error || '다운로드용 파일을 올리지 못했습니다.');
+      }
+      const url = `${location.origin}/d/${id}`;
+      const qr = await QRCode.toDataURL(url, { width: 480, margin: 1, errorCorrectionLevel: 'M' });
+      setShare({ url, qr });
+    } catch (error) {
+      flashToast(error.message || 'QR 코드를 만들지 못했습니다.');
+    } finally {
+      setSharing('');
+    }
+  }
+
   function next() {
     if (step === 0 && shots.length < 4) return flashToast('사진을 4장 이상 촬영하거나 불러와 주세요.');
     if (step === 1 && selected.length !== 4) return flashToast('네컷에 넣을 사진 4장을 선택해 주세요.');
@@ -673,9 +780,17 @@ function App() {
                 <div className="sms-input-row"><input id="phone" type="tel" inputMode="numeric" value={phone} onChange={e => setPhone(e.target.value)} placeholder="010-1234-5678"/><button onClick={sendMms} disabled={sending}><MessageCircle size={19}/>{sending ? '전송 중…' : '문자로 보내기'}</button></div>
                 <small>메세지미 MMS로 사진이 전송됩니다.</small>
               </div>
+              {share ? <div className="qr-box">
+                <img src={share.qr} alt="사진 다운로드 QR 코드"/>
+                <div><b>휴대폰 카메라로 찍어 주세요</b><small>네컷, 선택한 사진 4장{video ? ', 촬영 영상' : ''}을 받을 수 있어요. 7일 후 자동 삭제됩니다.</small><button type="button" onClick={() => setShare(null)}>QR 닫기</button></div>
+              </div> : <button className="action-card qr" onClick={createShare} disabled={!!sharing || !finalUrl}><span><QrCode/></span><div><b>{sharing || 'QR로 받기'}</b><small>휴대폰으로 스캔해 사진{video ? '·영상' : ''} 다운로드</small></div><ChevronRight/></button>}
               <button className="action-card download" onClick={downloadPhoto}><span><Download/></span><div><b>JPG 저장하기</b><small>기기에 고화질 파일로 저장</small></div><ChevronRight/></button>
+              {video && <div className="video-box">
+                <video src={video.url} controls playsInline muted/>
+                <button className="action-card video" onClick={downloadVideo}><span><Video/></span><div><b>촬영 영상 저장하기</b><small>촬영하는 동안 녹화된 영상</small></div><ChevronRight/></button>
+              </div>}
             </div>
-            <button className="restart" onClick={() => { setShots([]); setSelected([]); setStep(0); }}><RefreshCw size={17}/> 새로 촬영하기</button>
+            <button className="restart" onClick={() => { setShots([]); setSelected([]); setVideo(null); setStep(0); }}><RefreshCw size={17}/> 새로 촬영하기</button>
           </div>
         </div>}
       </section>
@@ -734,6 +849,89 @@ function loadImage(src) {
     img.onerror = reject;
     img.src = src;
   });
+}
+
+function videoExtension(type) {
+  return String(type).includes('mp4') ? 'mp4' : 'webm';
+}
+
+async function toJpegBlob(src, maxSide, quality) {
+  const img = await loadImage(src);
+  const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(img.naturalWidth * scale);
+  canvas.height = Math.round(img.naturalHeight * scale);
+  canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+  return new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
+}
+
+function downloadUrl(url) {
+  return `${url}${url.includes('?') ? '&' : '?'}download=1`;
+}
+
+function SharePage() {
+  const id = location.pathname.split('/')[2] || '';
+  const [share, setShare] = useState(null);
+  const [error, setError] = useState('');
+  const [video, setVideo] = useState(null);
+  const [videoStatus, setVideoStatus] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    fetch(`/api/share?id=${encodeURIComponent(id)}`, { cache: 'no-store' })
+      .then(async response => {
+        const result = await readApiResponse(response);
+        if (!response.ok) throw new Error(result.error || '사진을 불러오지 못했습니다.');
+        if (active) setShare(result);
+      })
+      .catch(err => active && setError(err.message));
+    return () => { active = false; };
+  }, [id]);
+
+  useEffect(() => () => video && URL.revokeObjectURL(video.url), [video]);
+
+  // 영상은 여러 조각으로 저장되어 있어 받은 뒤 하나로 합친다.
+  async function loadVideo() {
+    if (!share?.video || videoStatus) return;
+    try {
+      const parts = [];
+      for (let index = 0; index < share.video.parts.length; index += 1) {
+        setVideoStatus(`영상 불러오는 중… ${Math.round(index / share.video.parts.length * 100)}%`);
+        const response = await fetch(share.video.parts[index]);
+        if (!response.ok) throw new Error();
+        parts.push(await response.blob());
+      }
+      const blob = new Blob(parts, { type: share.video.type });
+      setVideo({ url: URL.createObjectURL(blob), name: `우리의네컷_영상.${videoExtension(share.video.type)}` });
+    } catch {
+      setError('영상을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.');
+    } finally {
+      setVideoStatus('');
+    }
+  }
+
+  const expires = share && new Intl.DateTimeFormat('ko-KR', { month: 'long', day: 'numeric' }).format(new Date(share.expiresAt));
+
+  return <main className="share-page">
+    <header className="topbar">
+      <div className="brand"><span className="brand-mark"><Sparkles size={21}/></span><span>우리의 네컷</span></div>
+    </header>
+    <section className="share-workspace">
+      {!share && !error && <p className="share-loading">사진을 불러오는 중…</p>}
+      {error && <p className="settings-error" role="alert">{error}</p>}
+      {share && <>
+        <div className="share-heading"><p className="eyebrow">DOWNLOAD</p><h1>오늘의 네컷</h1><p>{expires}까지 받을 수 있어요.</p></div>
+        <img className="share-strip" src={share.strip.url} alt="완성된 네컷 사진"/>
+        <a className="action-card download" href={downloadUrl(share.strip.url)}><span><Download/></span><div><b>네컷 사진 저장</b><small>JPG · {formatBytes(share.strip.size)}</small></div><ChevronRight/></a>
+        {share.photos.length > 0 && <div className="share-photos">
+          {share.photos.map((photo, index) => <a key={photo.url} href={downloadUrl(photo.url)}><img src={photo.url} alt={`선택한 사진 ${index + 1}`}/><span><Download size={14}/> {index + 1}번 사진</span></a>)}
+        </div>}
+        {share.video && (video
+          ? <div className="video-box"><video src={video.url} controls playsInline/><a className="action-card video" href={video.url} download={video.name}><span><Video/></span><div><b>촬영 영상 저장</b><small>{formatBytes(share.video.size)}</small></div><ChevronRight/></a></div>
+          : <button className="action-card video" onClick={loadVideo} disabled={!!videoStatus}><span><Video/></span><div><b>{videoStatus || '촬영 영상 받기'}</b><small>{formatBytes(share.video.size)}</small></div><ChevronRight/></button>)}
+      </>}
+    </section>
+  </main>;
 }
 
 function resizeImageFile(file, maxWidth, maxHeight, quality, outputType = 'image/jpeg') {
@@ -927,4 +1125,8 @@ function yieldToBrowser() {
   return new Promise(resolve => setTimeout(resolve, 0));
 }
 
-createRoot(document.getElementById('root')).render(location.pathname.startsWith('/admin') ? <AdminPage /> : <App />);
+createRoot(document.getElementById('root')).render(
+  location.pathname.startsWith('/admin') ? <AdminPage />
+    : location.pathname.startsWith('/d/') ? <SharePage />
+      : <App />
+);
